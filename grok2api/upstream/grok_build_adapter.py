@@ -709,18 +709,23 @@ def ensure_xconsole() -> None:
 
 def _local_solver_base_url(url: str | None = None) -> str:
     """Always pin local captcha to the in-container inline solver."""
+    # Always read fresh from env to avoid stale module-level variable cleared
+    # by a previous yescaptcha provider path (which sets LOCAL_SOLVER_URL="").
+    env_url = os.environ.get("GROK2API_LOCAL_SOLVER_URL") or os.environ.get("LOCAL_SOLVER_URL") or ""
     raw = (
         (url or "").strip()
+        or env_url
         or (LOCAL_SOLVER_URL or "").strip()
-        or os.environ.get("GROK2API_LOCAL_SOLVER_URL")
-        or os.environ.get("LOCAL_SOLVER_URL")
         or "http://127.0.0.1:5072"
     ).strip().rstrip("/")
     # Registration must never hit an external "local" URL; force loopback.
+    # Allow Docker hostnames (turnstile-solver) and loopback addresses.
     if (
         not raw
-        or "127.0.0.1" not in raw
-        and "localhost" not in raw
+        or not any(
+            token in raw
+            for token in ("127.0.0.1", "localhost", "turnstile-solver")
+        )
     ):
         return "http://127.0.0.1:5072"
     return raw
@@ -911,8 +916,7 @@ def registration_available() -> dict[str, Any]:
     if provider not in {"local", "yescaptcha"}:
         provider = "local"
     local_url = _local_solver_base_url(
-        LOCAL_SOLVER_URL
-        or os.environ.get("GROK2API_LOCAL_SOLVER_URL")
+        os.environ.get("GROK2API_LOCAL_SOLVER_URL")
         or os.environ.get("LOCAL_SOLVER_URL")
         or ""
     )
@@ -980,8 +984,11 @@ def _make_email_receiver(
 ):
     from grok2api.upstream.moemail import create_mailbox, fetch_messages, normalize_mail_provider
     from grok2api.config import MOEMAIL_API_KEY, MOEMAIL_BASE_URL, MOEMAIL_DOMAIN, MOEMAIL_EXPIRY_MS
+    import os
 
-    key = (api_key or MOEMAIL_API_KEY or "").strip()
+    # 优先使用传入的 api_key，其次尝试环境变量，最后回退模块级变量
+    env_key = os.environ.get("GROK2API_MOEMAIL_API_KEY", "") or os.environ.get("MOEMAIL_API_KEY", "")
+    key = (api_key or env_key or MOEMAIL_API_KEY or "").strip()
     if not key:
         raise ValueError(
             "Mail API key missing. Set GROK2API_MOEMAIL_API_KEY or pass api_key."
@@ -2394,10 +2401,10 @@ def _run_registration(
                 or ""
             ).strip() or None
             # Guard against accidental local leftover endpoint.
+            # Only strip loopback addresses, not Docker hostnames like turnstile-solver:5072.
             if endpoint and (
                 "127.0.0.1" in endpoint
                 or "localhost" in endpoint
-                or endpoint.rstrip("/").endswith(":5072")
             ):
                 endpoint = None
             solver_key = (
@@ -2959,7 +2966,47 @@ def _run_registration(
         )
         import scripts.sso_to_auth_json as sso_import
 
-        token = sso_import.sso_to_token(sso)
+        # ⚡ Hotfix: use ProtocolOAuthClient.login() instead of sso_to_auth_json device flow
+        print("[hotfix] trying ProtocolOAuthClient.login() instead of device flow", flush=True)
+        try:
+            from xconsole_client.oauth_protocol import ProtocolOAuthClient
+            poc = ProtocolOAuthClient(
+                impersonate="chrome131",
+                debug=False,
+            )
+            # Load SSO cookie into the session
+            poc.load_cookies({"sso": sso})
+            result = poc.login(
+                email,
+                password,
+                client_id="b1a00492-073a-47ea-816f-4c329264a828",
+                scopes=["openid", "profile", "email", "offline_access", "grok-cli:access", "api:access"],
+                redirect_host="127.0.0.1",
+                redirect_port=56121,
+                proxy="",
+            )
+            token = {
+                "access_token": result.access_token,
+                "refresh_token": result.refresh_token,
+                "expires_in": result.token.get("expires_in", 21600),
+            }
+            if token.get("access_token"):
+                print(f"[hotfix] ProtocolOAuthClient.login() SUCCESS! access_token={token['access_token'][:16]}...", flush=True)
+            else:
+                print(f"[hotfix] ProtocolOAuthClient.login() returned empty token", flush=True)
+                token = None
+        except Exception as e:
+            import traceback
+            print(f"[hotfix] ProtocolOAuthClient.login() failed: {e}", flush=True)
+            traceback.print_exc()
+            print(f"[hotfix] falling back to sso_to_auth_json device flow", flush=True)
+            token = sso_import.sso_to_token(sso)
+            if token and token.get('access_token'):
+                print(f'[hotfix] sso_to_token SUCCESS!', flush=True)
+            else:
+                print(f'[hotfix] sso_to_token FAILED: token={token}', flush=True)
+        finally:
+            pass
         if not token or not token.get("access_token"):
             _note_reg_pressure("device-flow conversion failed", pause_sec=10)
             raise RuntimeError(
@@ -3396,6 +3443,8 @@ def reclaim_orphaned_registration_sessions(
             "solving_turnstile",
             "waiting_email",
             "converting",
+            "importing",
+            "fetching_sso",
             "probing",
             "creating_account",
             "registering",

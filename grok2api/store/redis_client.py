@@ -259,11 +259,8 @@ def compare_and_delete(k: str, expected: str) -> bool:
     try:
         return bool(c.eval(script, 1, k, expected))
     except Exception:
-        # Fallback: best-effort
-        cur = c.get(k)
-        if cur == expected:
-            c.delete(k)
-            return True
+        # GET followed by DEL is not atomic and can delete a successor's lock.
+        # Lock release therefore fails closed when Lua is unavailable.
         return False
 
 
@@ -282,10 +279,7 @@ def renew_if_owner(k: str, expected: str, ttl_sec: float | int) -> bool:
     try:
         return bool(c.eval(script, 1, k, expected, str(max(1, int(ttl_sec)))))
     except Exception:
-        cur = c.get(k)
-        if cur == expected:
-            c.expire(k, max(1, int(ttl_sec)))
-            return True
+        # A non-atomic GET/EXPIRE can renew a lock after ownership changed.
         return False
 
 
@@ -310,3 +304,176 @@ def set_json(k: str, value: Any, ttl_sec: float | int) -> bool:
 def worker_id() -> str:
     """Stable-enough identity for this OS process (leader election)."""
     return f"{os.getpid()}@{os.uname().nodename if hasattr(os, 'uname') else 'host'}"
+
+
+# ── Redis Streams (workflow distribution) ────────────────────────────────────
+
+
+def xadd(stream: str, fields: dict[str, Any], *, maxlen: int | None = 10000) -> str | None:
+    """Append to a stream. Returns entry id or None if Redis unavailable."""
+    c = get_client()
+    if c is None:
+        return None
+    payload = {str(k): str(v) for k, v in fields.items()}
+    kwargs: dict[str, Any] = {}
+    if maxlen is not None:
+        kwargs["maxlen"] = int(maxlen)
+        kwargs["approximate"] = True
+    return str(c.xadd(stream, payload, **kwargs))
+
+
+def xgroup_create(stream: str, group: str, *, id: str = "0", mkstream: bool = True) -> bool:
+    """Create consumer group; ignore BUSYGROUP. Returns True if created or exists."""
+    c = get_client()
+    if c is None:
+        return False
+    try:
+        c.xgroup_create(stream, group, id=id, mkstream=mkstream)
+        return True
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "busygroup" in msg:
+            return True
+        raise
+
+
+def xreadgroup(
+    group: str,
+    consumer: str,
+    streams: dict[str, str],
+    *,
+    count: int = 1,
+    block_ms: int = 1000,
+) -> list[tuple[str, list[tuple[str, dict[str, str]]]]]:
+    """XREADGROUP. streams maps stream_name -> last_id ('>' for new)."""
+    c = get_client()
+    if c is None:
+        return []
+    raw = c.xreadgroup(group, consumer, streams=streams, count=count, block=block_ms)
+    out: list[tuple[str, list[tuple[str, dict[str, str]]]]] = []
+    for stream_name, entries in raw or []:
+        parsed: list[tuple[str, dict[str, str]]] = []
+        for entry_id, fields in entries:
+            parsed.append((str(entry_id), {str(k): str(v) for k, v in (fields or {}).items()}))
+        out.append((str(stream_name), parsed))
+    return out
+
+
+def xack(stream: str, group: str, *ids: str) -> int:
+    c = get_client()
+    if c is None or not ids:
+        return 0
+    return int(c.xack(stream, group, *ids) or 0)
+
+
+def xpending_range(stream: str, group: str, *, count: int = 20, consumer: str | None = None) -> list[dict[str, Any]]:
+    c = get_client()
+    if c is None:
+        return []
+    try:
+        # redis-py: xpending_range(name, groupname, min, max, count, consumername=None)
+        raw = c.xpending_range(stream, group, min="-", max="+", count=count, consumername=consumer)
+    except Exception:
+        return []
+    out = []
+    for item in raw or []:
+        if isinstance(item, dict):
+            out.append({str(k): item[k] for k in item})
+        else:
+            # tuple form: (id, consumer, idle, deliveries)
+            out.append({
+                "message_id": item[0],
+                "consumer": item[1],
+                "time_since_delivered": item[2],
+                "times_delivered": item[3],
+            })
+    return out
+
+
+def xclaim(
+    stream: str,
+    group: str,
+    consumer: str,
+    min_idle_ms: int,
+    message_ids: list[str],
+) -> list[tuple[str, dict[str, str]]]:
+    c = get_client()
+    if c is None or not message_ids:
+        return []
+    raw = c.xclaim(stream, group, consumer, min_idle_ms, message_ids)
+    out: list[tuple[str, dict[str, str]]] = []
+    for entry_id, fields in raw or []:
+        out.append((str(entry_id), {str(k): str(v) for k, v in (fields or {}).items()}))
+    return out
+
+
+def xautoclaim(
+    stream: str,
+    group: str,
+    consumer: str,
+    min_idle_ms: int = 30000,
+    start_id: str = "0-0",
+    count: int = 20,
+) -> list[tuple[str, dict[str, str]]]:
+    """Claim idle pending messages via XAUTOCLAIM or fallback to XPENDING + XCLAIM.
+
+    Returns list of (entry_id, fields) tuples for claimed messages.
+    """
+    c = get_client()
+    if c is None:
+        return []
+    # Try XAUTOCLAIM first (Redis >= 6.2)
+    try:
+        raw = c.xautoclaim(stream, group, consumer, min_idle_ms, start_id, count=count)
+        # xautoclaim returns [next_start_id, [(entry_id, {field: value}), ...]] or [(entry_id, {field: value}), ...]
+        # Handle both formats
+        entries: list = []
+        if isinstance(raw, (list, tuple)):
+            if len(raw) >= 2 and isinstance(raw[0], (str, bytes)):
+                # Format: [next_start_id, [(entry_id, fields), ...]]
+                entries = raw[1] if len(raw) > 1 else []
+            elif len(raw) >= 1 and isinstance(raw[0], (list, tuple)):
+                # Format: [(entry_id, fields), ...]
+                entries = raw
+            else:
+                entries = raw
+        else:
+            entries = raw or []
+        out: list[tuple[str, dict[str, str]]] = []
+        for item in entries:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                out.append((str(item[0]), {str(k): str(v) for k, v in (item[1] or {}).items()}))
+            elif isinstance(item, dict):
+                eid = item.get("message_id") or ""
+                fields = {str(k): str(v) for k, v in item.items() if k != "message_id"}
+                out.append((str(eid), fields))
+        return out
+    except (AttributeError, NotImplementedError):
+        pass
+    except Exception as exc:
+        err = str(exc).lower()
+        if "unknown command" in err or "no such command" in err or "wrong number" in err:
+            pass  # Fall through to fallback
+        else:
+            # Unexpected error, try fallback
+            pass
+    # Fallback: XPENDING + XCLAIM
+    pending = xpending_range(stream, group, count=count)
+    if not pending:
+        return []
+    # Filter by min_idle_ms
+    now_ms = int(time.time() * 1000)
+    ids_to_claim: list[str] = []
+    for p in pending:
+        idle = p.get("time_since_delivered", 0)
+        if isinstance(idle, (int, float)) and idle >= min_idle_ms:
+            ids_to_claim.append(str(p["message_id"]))
+        elif isinstance(idle, str):
+            try:
+                if int(idle) >= min_idle_ms:
+                    ids_to_claim.append(str(p["message_id"]))
+            except (ValueError, TypeError):
+                pass
+    if not ids_to_claim:
+        return []
+    return xclaim(stream, group, consumer, min_idle_ms, ids_to_claim)

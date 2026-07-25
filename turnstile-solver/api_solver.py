@@ -999,9 +999,15 @@ class TurnstileAPIServer:
                 await asyncio.sleep(3)
 
                 locator = page.locator('input[name="cf-turnstile-response"]')
-                max_attempts = 30
+                try:
+                    max_attempts = max(10, int(os.getenv("TURNSTILE_MAX_ATTEMPTS", "50") or 50))
+                except (TypeError, ValueError):
+                    max_attempts = 50
                 click_count = 0
-                max_clicks = 10
+                try:
+                    max_clicks = max(5, int(os.getenv("TURNSTILE_MAX_CLICKS", "15") or 15))
+                except (TypeError, ValueError):
+                    max_clicks = 15
 
                 for attempt in range(max_attempts):
                     try:

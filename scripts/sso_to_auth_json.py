@@ -77,7 +77,7 @@ def _device_flow_retries() -> int:
     # Bulk registration can burst device/code after many SSO successes; give
     # rate-limit retries more headroom than the historical default of 3.
     try:
-        return max(1, min(12, int(os.getenv("GROK2API_SSO_DEVICE_RETRIES", "6") or 6)))
+        return max(1, min(30, int(os.getenv("GROK2API_SSO_DEVICE_RETRIES", "6") or 6)))
     except (TypeError, ValueError):
         return 6
 
@@ -325,7 +325,10 @@ def poll_token(
                 if error == "slow_down":
                     interval_f = min(10.0, interval_f + 1.0)
                     continue
-                print(f"  ❌ token: {error or f'HTTP {code}'}")
+                body_preview = (getattr(r, "text", None) or "")[:200]
+                print(f"  ❌ token: {error or f'HTTP {code}'} body={body_preview!r}")
+                # access_denied / invalid_grant often means approve did not stick;
+                # return None so outer loop can retry full device flow.
                 return None
             except Exception as e:  # noqa: BLE001
                 # Transient network blip — retry until deadline.

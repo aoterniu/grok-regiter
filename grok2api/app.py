@@ -42,6 +42,7 @@ import grok2api.protocol.openai_responses as oai_resp
 import grok2api.pool.token_maintainer as token_maintainer
 from grok2api.admin.admin_routes import router as admin_router
 from grok2api.pool.auth import AuthError, GrokCredentials, load_credentials, upstream_headers
+from grok2api.branding import product_name
 from grok2api.config import (
     FORCE_UPSTREAM_STREAM,
     HOST,
@@ -470,6 +471,13 @@ def _on_startup() -> None:
     except Exception as e:  # noqa: BLE001
         print(f"  (models catalog seed skipped: {e})")
 
+    # Bootstrap admin user (Phase 1.1)
+    try:
+        from grok2api.api_v2 import bootstrap_admin_on_startup
+        bootstrap_admin_on_startup()
+    except Exception as e:  # noqa: BLE001
+        print(f"  (admin bootstrap skipped: {e})")
+
     try:
         from grok2api.upstream.oidc_auth import normalize_auth_file_keys
         from grok2api.pool.auth_store import read_auth_map
@@ -671,9 +679,9 @@ async def _on_shutdown() -> None:
 
 
 app = FastAPI(
-    title="grokcli-2api",
+    title=product_name(),
     description=(
-        "OpenAI + Anthropic Messages API compatible gateway powered by Grok OIDC "
+        "OmniBridge-compatible OpenAI + Anthropic Messages API gateway powered by Grok OIDC "
         "session tokens. High-concurrency multi-worker with Redis + PostgreSQL."
     ),
     version=APP_VERSION,
@@ -713,7 +721,10 @@ async def _usage_request_context_middleware(request: Request, call_next):
     except Exception:
         token = _usage_request_ctx.set(None)
     try:
-        return await call_next(request)
+        response = await call_next(request)
+        # New display identity; existing X-Grok2API-* headers are untouched.
+        response.headers.setdefault("X-OmniBridge-Version", APP_VERSION)
+        return response
     finally:
         try:
             _usage_request_ctx.reset(token)
@@ -722,6 +733,11 @@ async def _usage_request_context_middleware(request: Request, call_next):
 
 
 app.include_router(admin_router)
+# Additive provider/admin-v2 routes.  Legacy /admin and Grok routes remain in
+# place while the Vue migration is opt-in.
+from grok2api.api_v2 import admin_router as provider_admin_router, public_router as provider_public_router
+app.include_router(provider_admin_router)
+app.include_router(provider_public_router)
 
 
 # ── request models ──────────────────────────────────────────────────────────
@@ -3774,74 +3790,8 @@ def _normalize_stream_finish_reason(
 
 @app.get("/health")
 async def health():
-    """Bounded readiness probe — never triggers OIDC refresh or full account dump."""
-    reg: dict[str, Any] = {"available": False}
-    try:
-        import grok2api.upstream.grok_build_adapter as _reg
-
-        reg = _reg.registration_available()
-    except Exception as e:  # noqa: BLE001
-        reg = {"available": False, "error": str(e)}
-    store_info: dict[str, Any] = {}
-    leader_info: dict[str, Any] = {}
-    try:
-        from grok2api.store import store_status
-
-        store_info = store_status()
-    except Exception as e:  # noqa: BLE001
-        store_info = {"error": str(e)}
-    try:
-        from grok2api.store.leader import status as leader_status
-
-        leader_info = leader_status()
-    except Exception as e:  # noqa: BLE001
-        leader_info = {"error": str(e)}
-    try:
-        # Counts only; omit the hundreds-of-accounts payload.
-        # Offload sync store IO so health never blocks the event loop.
-        pool = await asyncio.to_thread(
-            account_pool.pool_summary, include_accounts=False
-        )
-        # Health must stay a bounded read-only route. Do not make an OIDC
-        # refresh request while resolving the representative account.
-        creds = await asyncio.to_thread(account_pool.acquire, auto_refresh=False)
-        return {
-            "status": "ok",
-            "version": APP_VERSION,
-            "email": creds.email,
-            "expires_at": creds.expires_at,
-            "auth_key": creds.auth_key,
-            "upstream": UPSTREAM_BASE,
-            "auth_required": apikeys.auth_required(),
-            "account_mode": pool.get("mode"),
-            "accounts_live": pool.get("live"),
-            "accounts_enabled": pool.get("enabled"),
-            "accounts_total": pool.get("total"),
-            "accounts_cooldown": pool.get("in_cooldown"),
-            "accounts_expired": pool.get("expired"),
-            "accounts_model_blocked": pool.get("model_blocked"),
-            "accounts_disabled": pool.get("disabled"),
-            "multi_account": (pool.get("total") or 0) > 1,
-            # light=True avoids rescanning auth.json for min_remaining on every poll
-            "token_maintainer": token_maintainer.status(light=True),
-            "model_health": model_health.status(light=True),
-            "conversation_affinity": conversation_affinity.status(),
-            "registration": reg,
-            "store": store_info,
-            "maintainer_leader": leader_info,
-        }
-    except AuthError as e:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "status": "auth_error",
-                "message": str(e),
-                "version": APP_VERSION,
-                "registration": reg,
-                "store": store_info,
-                "maintainer_leader": leader_info,
-            },
-        )
+    """Public liveness endpoint. Detailed readiness is authenticated admin data."""
+    return {"status": "ok", "version": APP_VERSION, "ready": True}
 
 
 @app.get("/metrics")
@@ -3914,7 +3864,8 @@ async def root():
     if html is not None:
         return html
     return {
-        "name": "grokcli-2api",
+        "name": product_name(),
+        "legacy_name": "grokcli-2api",
         "version": APP_VERSION,
         "docs": "/docs",
         "admin": "/admin",
@@ -4006,6 +3957,20 @@ async def admin_settings_page():
 @app.get("/v1/models", dependencies=[Depends(require_api_key)])
 @app.get("/models", dependencies=[Depends(require_api_key)])
 async def list_models():
+    # Preserve the legacy catalog unless the unified router is explicitly
+    # enabled. Once enabled, catalog failures must not silently return a
+    # different provider set than chat routing would use.
+    from grok2api.features import openai_runtime_enabled, unified_router_enabled
+    if openai_runtime_enabled() and unified_router_enabled():
+        try:
+            from grok2api.domain.routing.router import public_models
+            return {"object": "list", "data": public_models()}
+        except Exception:
+            return openai_error(
+                "unified model catalog is temporarily unavailable",
+                status=503,
+                err_type="service_unavailable",
+            )
     return {"object": "list", "data": load_models_from_cache()}
 
 
@@ -4195,6 +4160,27 @@ async def chat_completions(
         return openai_error(
             "messages is required", status=400, err_type="invalid_request_error"
         )
+
+    # Unified routing is opt-in.  Exact provider-model records win over the
+    # legacy alias table; capability and provider metadata decide the route.
+    # Existing Grok-only deployments therefore keep their current behavior.
+    from grok2api.providers.base import ProviderUnavailable
+    try:
+        from grok2api.features import openai_runtime_enabled, unified_router_enabled
+        if openai_runtime_enabled() and unified_router_enabled():
+            from grok2api.domain.routing.router import resolve
+            route = resolve(
+                model_id=req.model,
+                explicit_provider=(req.model_extra or {}).get("provider"),
+                capability="chat",
+            )
+            if route.provider == "openai":
+                from grok2api.providers.openai.runtime import provider as openai_provider
+                return await openai_provider.chat_response(
+                    req.model_dump(exclude_none=True), model=route.model
+                )
+    except ProviderUnavailable as exc:
+        return openai_error(str(exc), status=400, err_type="invalid_request_error")
 
     key_id = _api_key_id(api_key)
     timing = RequestTiming(protocol="openai", stream=bool(req.stream))

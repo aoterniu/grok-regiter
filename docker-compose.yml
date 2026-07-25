@@ -43,6 +43,7 @@ services:
       - path: .env
         required: false
     ports:
+      - "5072:5072"
       # Only the app API is published. Postgres/Redis stay internal-only
       # (compose network). Inline Turnstile Solver listens on container
       # loopback 127.0.0.1:5072 and is NOT published to the host.
@@ -55,8 +56,8 @@ services:
       GROK2API_HOST: "0.0.0.0"
       GROK2API_PORT: "3000"
       GROK2API_OPEN_BROWSER: "0"
-      GROK2API_TOKEN_MAINTAIN: "1"
-      GROK2API_MODEL_HEALTH: "1"
+      GROK2API_TOKEN_MAINTAIN: "0"
+      GROK2API_MODEL_HEALTH: "0"
       GROK2API_REASONING_COMPAT: "off"
       GROK2API_STORE_BACKEND: "hybrid"
       # Multi-worker: default 2 (enough for hybrid; override via .env for large hosts)
@@ -72,7 +73,7 @@ services:
       GROK2API_LOCAL_SOLVER_URL: "${GROK2API_LOCAL_SOLVER_URL:-http://127.0.0.1:5072}"
       LOCAL_SOLVER_URL: "${LOCAL_SOLVER_URL:-http://127.0.0.1:5072}"
       GROK2API_INLINE_SOLVER: "${GROK2API_INLINE_SOLVER:-1}"
-      TURNSTILE_HOST: "127.0.0.1"
+      TURNSTILE_HOST: "${TURNSTILE_HOST:-0.0.0.0}"
       TURNSTILE_PORT: "5072"
       # Align with registration concurrency (default 3)
       GROK2API_REG_CONCURRENCY: "${GROK2API_REG_CONCURRENCY:-3}"
@@ -81,9 +82,13 @@ services:
       # Idle memory: warm browsers only when solving captcha; reclaim after quiet period
       TURNSTILE_LAZY: "${TURNSTILE_LAZY:-1}"
       TURNSTILE_IDLE_SEC: "${TURNSTILE_IDLE_SEC:-180}"
+      # Optional Gmail IMAP fallback. Inject values through .env or Docker
+      # secrets; never put credentials in this compose file.
+      GMAIL_IMAP_USER: "${GMAIL_IMAP_USER:-}"
+      GMAIL_IMAP_PASS: "${GMAIL_IMAP_PASS:-}"
     healthcheck:
       # $$ keeps substitution inside the container so override ports (e.g. 40081) work
-      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:$${GROK2API_PORT:-3000}/health >/dev/null"]
+      test: ["CMD-SHELL", "curl -sS http://127.0.0.1:$${GROK2API_PORT:-3000}/health >/dev/null"]
       interval: 10s
       timeout: 3s
       retries: 12
@@ -91,6 +96,10 @@ services:
     volumes:
       - ./data:/app/data
       - ./turnstile-solver/logs:/app/turnstile-solver/logs
+      # Hotfix: keep registration solver URL fix without full image rebuild.
+      - ./grok2api/admin/settings_store.py:/app/grok2api/admin/settings_store.py:ro
+      - ./grok2api/upstream/grok_build_adapter.py:/app/grok2api/upstream/grok_build_adapter.py:ro
+      - ./scripts/sso_to_auth_json.py:/app/scripts/sso_to_auth_json.py:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -116,5 +125,7 @@ networks:
   default:
     name: grokcli-2api_default
     driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: 1280
     labels:
       com.grokcli-2api.network: "shared-upstream"

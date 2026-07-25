@@ -1,0 +1,24 @@
+{
+  "created_at": "2026-07-24T23:40:23+08:00",
+  "retest_window": {
+    "from": "2026-07-25T23:40:23+08:00",
+    "to": "2026-07-27T23:40:23+08:00",
+    "note": "Wait 24-72h then smoke device-flow; only then batch rereg from this list"
+  },
+  "policy": {
+    "do_not_delete_in_g2a": true,
+    "do_not_delete_in_sub2api": true,
+    "no_batch_rereg_until_device_flow_ok": true
+  },
+  "counts": {
+    "dead_total": 243,
+    "with_email": 242,
+    "unique_emails": 242,
+    "with_sso": 243,
+    "with_refresh_token": 243
+  },
+  "sources": {
+    "register-email": 242,
+    "sso-import": 1
+  }
+}

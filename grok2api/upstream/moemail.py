@@ -13,6 +13,7 @@ Providers:
 from __future__ import annotations
 
 import email
+import imaplib
 import os
 import random
 import re
@@ -1526,3 +1527,127 @@ def test_xai_proxy(
             "transport": "httpx",
             "proxy_enabled": bool(proxy_cfg),
         }
+
+
+def gmail_imap_fetch_messages(
+    address: str,
+    *,
+    user: str | None = None,
+    password: str | None = None,
+    search_minutes: int = 30,
+) -> list[dict[str, Any]]:
+    """Fetch recent emails from Gmail IMAP matching the recipient address.
+
+    Used when Cloudflare Email Routing forwards all mails to Gmail,
+    making the CF Temp Email HTTP API unable to receive verification codes.
+
+    Returns messages in the same format as cfmail_fetch_messages()
+    for compatibility with _MailReceiver.wait_for_code().
+    """
+    user = user or os.environ.get("GMAIL_IMAP_USER", "").strip()
+    password = password or os.environ.get("GMAIL_IMAP_PASS", "").strip()
+    if not user or not password:
+        return []
+
+    messages: list[dict[str, Any]] = []
+    try:
+        conn = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+        conn.login(user, password)
+        conn.select("INBOX")
+
+        # Search for emails in the last N minutes
+        since_dt = (time.time() - search_minutes * 60)
+        # IMAP search by date: "SINCE" uses date only (not time), so we use
+        # a broader search and filter client-side
+        date_str = time.strftime("%d-%b-%Y", time.gmtime(since_dt))
+        search_cmd = f'(SINCE {date_str} TO "{address}")'
+        typ, data = conn.search(None, search_cmd)
+        if typ != "OK":
+            conn.logout()
+            return []
+
+        ids = (data[0] or b"").decode().split()
+        # Sort by newest first (UIDs are ascending, so reverse)
+        ids = ids[-20:]  # limit to last 20
+
+        for mid in reversed(ids):
+            try:
+                typ, msg_data = conn.fetch(mid, "(RFC822)")
+                if typ != "OK":
+                    continue
+                raw = msg_data[0][1] if isinstance(msg_data[0], tuple) else msg_data[0]
+                if not raw:
+                    continue
+                msg = email.message_from_bytes(raw, policy=policy.default)
+
+                to_addr = str(msg.get("To", "") or "")
+                from_addr = str(msg.get("From", "") or "")
+                subject = str(msg.get("Subject", "") or "")
+
+                # Only process emails for our target address
+                if address.lower() not in to_addr.lower():
+                    continue
+
+                # Extract body text
+                body_text = ""
+                body_html = ""
+                if msg.is_multipart():
+                    for part in msg.walk():
+                        ctype = part.get_content_type() or ""
+                        cdisp = str(part.get("Content-Disposition", "") or "")
+                        if "attachment" in cdisp:
+                            continue
+                        try:
+                            payload = part.get_payload(decode=True)
+                            if payload is None:
+                                continue
+                            decoded = payload.decode("utf-8", errors="replace")
+                            if "text/plain" in ctype:
+                                body_text += decoded
+                            elif "text/html" in ctype:
+                                body_html += decoded
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        payload = msg.get_payload(decode=True)
+                        if payload:
+                            body_text = payload.decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+
+                # Extract verification codes from body
+                codes: list[str] = []
+                combined = body_text + "\n" + body_html
+                m = re.search(r"\b([A-Z0-9]{3})-([A-Z0-9]{3})\b", combined, re.I)
+                if m:
+                    codes.append("".join(m.groups()).upper())
+                else:
+                    m2 = re.search(r"\b([A-Z0-9]{6})\b", combined, re.I)
+                    if m2 and "x.ai" in combined.lower():
+                        codes.append(m2.group(1).upper())
+
+                messages.append({
+                    "subject": subject,
+                    "from_address": from_addr,
+                    "from": from_addr,
+                    "to": to_addr,
+                    "content": body_text,
+                    "text": body_text,
+                    "textBody": body_text,
+                    "html": body_html,
+                    "htmlBody": body_html,
+                    "body": body_text,
+                    "verificationCode": codes[0] if codes else "",
+                    "extracted": {"codes": codes},
+                    "source": "gmail_imap",
+                })
+            except Exception:
+                continue
+
+        conn.logout()
+    except Exception:
+        pass
+
+    return messages
+

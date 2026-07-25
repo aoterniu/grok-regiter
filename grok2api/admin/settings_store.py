@@ -2219,9 +2219,20 @@ def _normalize_registration_config(
         )
         provider_raw = "local" if has_local or not has_yes else "yescaptcha"
     cfg["captcha_provider"] = provider_raw
-    # Local is always inline; YesCaptcha must not carry local URL.
+    # Local solver: prefer explicit stored URL, else fall back to inline.
     if provider_raw == "local":
-        cfg["local_solver_url"] = "http://127.0.0.1:5072"
+        stored_url = str(src.get("local_solver_url") or "").strip()
+        env_url = str(env.get("local_solver_url") or "").strip()
+        # Prefer explicit stored URL, then env (compose/turnstile-solver), then inline.
+        chosen = stored_url or env_url or "http://127.0.0.1:5072"
+        # If stored still points at dead inline loopback but env has a real solver, use env.
+        if (
+            stored_url in {"http://127.0.0.1:5072", "http://localhost:5072"}
+            and env_url
+            and env_url not in {"http://127.0.0.1:5072", "http://localhost:5072"}
+        ):
+            chosen = env_url
+        cfg["local_solver_url"] = chosen.rstrip("/")
     else:
         cfg["local_solver_url"] = ""
     cfg["yescaptcha_key"] = _pick_str("yescaptcha_key", 512)
@@ -2291,7 +2302,9 @@ def get_registration_config(*, include_secrets: bool = True) -> dict[str, Any]:
     prefers PostgreSQL under hybrid multi-worker, so admin saves are visible
     on every worker without restart.
     """
-    stored = _get_setting_value("registration_config", None)
+    # registration_config is latency-sensitive; read fresh from durable store
+    # instead of sticky in-memory cache so other workers see the latest save.
+    stored = _load_disk().get("registration_config", None)
     if not isinstance(stored, dict):
         stored = {}
     cfg = _normalize_registration_config(stored, merge_env=True)
@@ -2381,7 +2394,8 @@ def set_registration_config(
         raise ValueError("registration_config must be an object")
     patch = dict(patch or {})
 
-    current_stored = _get_setting_value("registration_config", None)
+    # Read the latest durable copy directly to avoid stale per-worker cache.
+    current_stored = _load_disk().get("registration_config", None)
     if not isinstance(current_stored, dict):
         current_stored = {}
 
@@ -2609,8 +2623,19 @@ def apply_registration_config_to_runtime(cfg: dict[str, Any] | None = None) -> N
     provider = str(cfg.get("captcha_provider") or "local").strip().lower()
     if provider not in {"local", "yescaptcha"}:
         provider = "local"
-    # Local captcha is always the in-container inline solver.
-    local_solver_url = "http://127.0.0.1:5072" if provider == "local" else ""
+    # Prefer stored/env local_solver_url (e.g. http://turnstile-solver:5072).
+    # Only fall back to in-container inline loopback when nothing is configured.
+    if provider == "local":
+        local_solver_url = (
+            str(cfg.get("local_solver_url") or "").strip()
+            or os.environ.get("GROK2API_LOCAL_SOLVER_URL")
+            or os.environ.get("LOCAL_SOLVER_URL")
+            or os.environ.get("GROK2API_YESCAPTCHA_ENDPOINT")
+            or os.environ.get("YESCAPTCHA_ENDPOINT")
+            or "http://127.0.0.1:5072"
+        ).strip().rstrip("/")
+    else:
+        local_solver_url = ""
     yes = str(cfg.get("yescaptcha_key") or "").strip()
     proxy = str(cfg.get("proxy") or "").strip()
     proxy_user = str(cfg.get("proxy_username") or "").strip()
@@ -2682,21 +2707,29 @@ def apply_registration_config_to_runtime(cfg: dict[str, Any] | None = None) -> N
         _set_env("YESCAPTCHA_API_KEY", local_key)
         yes = local_key
     else:
-        # YesCaptcha cloud mode must not inherit local solver endpoint/key.
+        # YesCaptcha / OhMyCaptcha mode must not inherit local solver endpoint/key.
         for k in (
             "GROK2API_LOCAL_SOLVER_URL",
             "LOCAL_SOLVER_URL",
-            "GROK2API_YESCAPTCHA_ENDPOINT",
-            "YESCAPTCHA_ENDPOINT",
             "YESCAPTCHA_API_BASE",
         ):
             os.environ.pop(k, None)
+        # Prefer operator env, then known local OhMyCaptcha host endpoint.
+        custom_ep = (
+            os.environ.get("GROK2API_YESCAPTCHA_ENDPOINT")
+            or os.environ.get("YESCAPTCHA_ENDPOINT")
+            or ""
+        ).strip()
+        if not custom_ep:
+            custom_ep = "http://turnstile-solver:5072"
+        _set_env("GROK2API_YESCAPTCHA_ENDPOINT", custom_ep)
+        _set_env("YESCAPTCHA_ENDPOINT", custom_ep)
         if yes:
             _set_env("GROK2API_YESCAPTCHA_KEY", yes)
             _set_env("YESCAPTCHA_API_KEY", yes)
         else:
-            os.environ.pop("GROK2API_YESCAPTCHA_KEY", None)
-            os.environ.pop("YESCAPTCHA_API_KEY", None)
+            # Keep existing env key if present.
+            pass
     # Mirror full multi-line text into both pool + legacy single-proxy envs.
     # Adapter / SSO helpers still read GROK2API_XAI_PROXY for first-proxy fallback.
     if proxy:
@@ -2850,13 +2883,13 @@ def resolve_registration_inputs(
         merged["domain"] = str(overrides.get(active_dom_slot) or "").strip()
         merged[active_dom_slot] = merged["domain"]
 
-    if "api_key" in overrides and not (
+    if "api_key" in overrides and overrides.get("api_key") is not None and not (
         isinstance(overrides.get("api_key"), str)
         and ("…" in overrides.get("api_key") or overrides.get("api_key") == "****")
     ):
         merged[active_key_slot] = str(overrides.get("api_key") or "").strip()
         merged["api_key"] = merged[active_key_slot]
-    elif active_key_slot in overrides and not (
+    elif active_key_slot in overrides and overrides.get(active_key_slot) is not None and not (
         isinstance(overrides.get(active_key_slot), str)
         and (
             "…" in str(overrides.get(active_key_slot) or "")

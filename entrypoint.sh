@@ -70,12 +70,16 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Force local solver URL to loopback when using inline mode.
-if [[ "${provider}" == "local" && "${enable_solver}" != "0" ]]; then
-  export GROK2API_CAPTCHA_PROVIDER=local
-  export CAPTCHA_PROVIDER=local
-  export GROK2API_LOCAL_SOLVER_URL="http://127.0.0.1:${solver_port}"
-  export LOCAL_SOLVER_URL="http://127.0.0.1:${solver_port}"
+# Always start inline Camoufox solver when enabled.
+# - local captcha mode uses it directly
+# - yescaptcha+ohmycaptcha mode often upstreams to this solver on :5072
+if [[ "${enable_solver}" != "0" ]]; then
+  if [[ "${provider}" == "local" ]]; then
+    export GROK2API_CAPTCHA_PROVIDER=local
+    export CAPTCHA_PROVIDER=local
+    export GROK2API_LOCAL_SOLVER_URL="http://127.0.0.1:${solver_port}"
+    export LOCAL_SOLVER_URL="http://127.0.0.1:${solver_port}"
+  fi
   start_inline_solver
 fi
 
