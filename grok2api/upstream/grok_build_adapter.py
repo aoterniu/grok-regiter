@@ -2966,24 +2966,17 @@ def _run_registration(
         )
         import scripts.sso_to_auth_json as sso_import
 
-        # ⚡ Hotfix: use ProtocolOAuthClient.login() instead of sso_to_auth_json device flow
-        print("[hotfix] trying ProtocolOAuthClient.login() instead of device flow", flush=True)
+        # ⚡ Hotfix: use login_with_protocol (reuses XConsoleAuthClient session + fixed Action ID)
+        print("[hotfix] trying login_with_protocol(auth_client=client)...", flush=True)
+        token = None
         try:
-            from xconsole_client.oauth_protocol import ProtocolOAuthClient
-            poc = ProtocolOAuthClient(
-                impersonate="chrome131",
-                debug=False,
-            )
-            # Load SSO cookie into the session
-            poc.load_cookies({"sso": sso})
-            result = poc.login(
+            from xconsole_client.oauth_protocol import login_with_protocol
+            result = login_with_protocol(
                 email,
                 password,
-                client_id="b1a00492-073a-47ea-816f-4c329264a828",
-                scopes=["openid", "profile", "email", "offline_access", "grok-cli:access", "api:access"],
-                redirect_host="127.0.0.1",
-                redirect_port=56121,
-                proxy="",
+                debug=True,
+                session_cookies={"sso": sso},
+                auth_client=client,
             )
             token = {
                 "access_token": result.access_token,
@@ -2991,20 +2984,46 @@ def _run_registration(
                 "expires_in": result.token.get("expires_in", 21600),
             }
             if token.get("access_token"):
-                print(f"[hotfix] ProtocolOAuthClient.login() SUCCESS! access_token={token['access_token'][:16]}...", flush=True)
+                print(f"[hotfix] login_with_protocol SUCCESS! access_token={token['access_token'][:16]}...", flush=True)
             else:
-                print(f"[hotfix] ProtocolOAuthClient.login() returned empty token", flush=True)
+                print(f"[hotfix] login_with_protocol returned empty token", flush=True)
                 token = None
-        except Exception as e:
+        except Exception as e1:
             import traceback
-            print(f"[hotfix] ProtocolOAuthClient.login() failed: {e}", flush=True)
+            print(f"[hotfix] login_with_protocol failed: {e1}", flush=True)
             traceback.print_exc()
+            # Fallback 1: sso_to_auth_json device flow
             print(f"[hotfix] falling back to sso_to_auth_json device flow", flush=True)
-            token = sso_import.sso_to_token(sso)
-            if token and token.get('access_token'):
-                print(f'[hotfix] sso_to_token SUCCESS!', flush=True)
-            else:
-                print(f'[hotfix] sso_to_token FAILED: token={token}', flush=True)
+            try:
+                token = sso_import.sso_to_token(sso)
+                if token and token.get('access_token'):
+                    print(f'[hotfix] sso_to_token SUCCESS!', flush=True)
+            except Exception as e2:
+                print(f"[hotfix] sso_to_token also failed: {e2}", flush=True)
+                token = None
+            # Fallback 2: fingerprint browser API (if available)
+            if not token:
+                try:
+                    import urllib.request, json as _j
+                    fp_url = "http://127.0.0.1:56666/api/oauth/consent"
+                    fp_payload = _j.dumps({
+                        "sso": sso,
+                        "email": email,
+                        "password": password,
+                    }).encode()
+                    fp_req = urllib.request.Request(fp_url, data=fp_payload,
+                        headers={"Content-Type": "application/json"},
+                        method="POST")
+                    try:
+                        with urllib.request.urlopen(fp_req, timeout=30) as fp_resp:
+                            fp_data = _j.loads(fp_resp.read())
+                            if fp_data.get("access_token"):
+                                token = fp_data
+                                print(f"[hotfix] fingerprint API SUCCESS!", flush=True)
+                    except Exception:
+                        print(f"[hotfix] fingerprint API not available", flush=True)
+                except Exception:
+                    pass
         finally:
             pass
         if not token or not token.get("access_token"):

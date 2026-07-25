@@ -633,24 +633,146 @@ class ProtocolOAuthClient:
             return str(resp.url)
 
         def _submit_oauth2_consent(page_url: str, page_html: str = "") -> str:
-            """POST Next.js submitOAuth2Consent server action; return authorization code."""
+            """POST Next.js submitOAuth2Consent server action; return authorization code.
+
+            Enhanced Action ID extraction with multiple fallback strategies:
+            1. Exact match: createServerReference("<hash>", "<name>submitOAuth2Consent")
+            2. Any createServerReference hash
+            3. "actionId": "<hash>" from RSC payload or inline JS
+            4. next-action meta tag / data attribute
+            5. Any 40-44 hex hash near "consent" keyword
+            6. Fallback to hardcoded constant
+            """
             import json as _json
 
             action_id = SUBMIT_OAUTH2_CONSENT_ACTION
-            # Prefer live action id from page chunks if present.
-            m = re.search(r'createServerReference\)\("([a-f0-9]{40,44})"[^)]*submitOAuth2Consent', page_html)
-            if not m:
-                m = re.search(r'createServerReference\)\("([a-f0-9]{40,44})"', page_html)
+            found_by = "hardcoded"
+
+            # === Strategy 1: Exact match submitOAuth2Consent function name ===
+            m = re.search(
+                r'createServerReference\s*\(\s*"([a-f0-9]{32,64})"\s*,\s*"([^"]*submitOAuth2Consent[^"]*)"',
+                page_html,
+            )
             if m:
                 action_id = m.group(1)
+                found_by = "strategy1: exact submitOAuth2Consent"
 
-            # Router state tree for consent page (URL-encoded JSON).
+            # === Strategy 2: Any createServerReference with consent-related name ===
+            if not m:
+                m = re.search(r'createServerReference\s*\(\s*"([a-f0-9]{32,64})"\s*,\s*"([^"]*consent[^"]*)"', page_html, re.I)
+                if m:
+                    action_id = m.group(1)
+                    found_by = "strategy2: consent-related createServerReference"
+
+            # === Strategy 3: Any createServerReference hash ===
+            if not m:
+                m = re.search(r'createServerReference\s*\(\s*"([a-f0-9]{32,64})"', page_html)
+                if m:
+                    action_id = m.group(1)
+                    found_by = "strategy3: any createServerReference"
+
+            # === Strategy 4: "actionId" key in JSON/RSC payload ===
+            if not m:
+                m = re.search(r'"actionId"\s*:\s*"([a-f0-9]{32,64})"', page_html)
+                if m:
+                    action_id = m.group(1)
+                    found_by = "strategy4: actionId JSON key"
+
+            # === Strategy 5: next-action meta tag or data attribute ===
+            if not m:
+                m = re.search(r'next-action[=:]\s*["\']([a-f0-9]{32,64})["\']', page_html, re.I)
+                if m:
+                    action_id = m.group(1)
+                    found_by = "strategy5: next-action attribute"
+
+            # === Strategy 6: Any 40-44 hex hash near "consent" keyword ===
+            if not m:
+                consent_idx = page_html.find("consent")
+                if consent_idx >= 0:
+                    context = page_html[max(0, consent_idx - 500):consent_idx + 500]
+                    m = re.search(r'"([a-f0-9]{40,44})"', context)
+                    if m:
+                        action_id = m.group(1)
+                        found_by = "strategy6: hex near consent keyword"
+
+            # === Strategy 7: All hex hashes, pick the longest ===
+            if not m:
+                all_hashes = re.findall(r'"([a-f0-9]{40,44})"', page_html)
+                if all_hashes:
+                    action_id = all_hashes[0]
+                    found_by = "strategy7: first of {len(all_hashes)} hashes"
+
+            # === Strategy 8: Fetch JS chunks and search for action ID ===
+            if not m:
+                try:
+                    js_urls = list(set(re.findall(r'src="(/_next/static/chunks/[^"]+\.js)"', page_html)))
+                    if js_urls:
+                        self._log(f"strategy8: searching {len(js_urls)} JS chunks...")
+                        for js_path in js_urls:
+                            try:
+                                js_full = f"https://accounts.x.ai{js_path}"
+                                js_resp = self._s.get(js_full, headers={"accept": "*/*"}, timeout=10)
+                                js_text = js_resp.text if hasattr(js_resp, 'text') else (js_resp.content.decode('utf-8', 'replace') if hasattr(js_resp, 'content') else '')
+                                # Look for submitOAuth2Consent reference
+                                sa_m = re.search(r'createServerReference\s*\(\s*"([a-f0-9]{32,64})"\s*,\s*"([^"]*submitOAuth2Consent[^"]*)"', js_text)
+                                if sa_m:
+                                    action_id = sa_m.group(1)
+                                    found_by = "strategy8: js chunk submitOAuth2Consent"
+                                    break
+                                # Fallback: any 42-char hex near "consent" in js
+                                if not m:
+                                    js_hashes = re.findall(r'"([a-f0-9]{40,44})"', js_text)
+                                    if js_hashes and "consent" in js_text.lower():
+                                        action_id = js_hashes[0]
+                                        found_by = "strategy8: js chunk consent-related hash"
+                                        break
+                            except Exception:
+                                continue
+                except Exception as e:
+                    self._log(f"strategy8 error: {e}")
+
+            # === Strategy 9: Try to find action ID from RSC payload ===
+            if not m:
+                try:
+                    # Parse self.__next_f.push RSC segments
+                    rsc_segments = re.findall(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)', page_html)
+                    for seg in rsc_segments:
+                        unescaped = seg.replace('\\"', '"')
+                        # Look for actionId in the RSC payload
+                        aid_m = re.search(r'"actionId"\s*:\s*"([a-f0-9]{32,64})"', unescaped)
+                        if aid_m:
+                            action_id = aid_m.group(1)
+                            found_by = "strategy9: RSC payload actionId"
+                            break
+                except Exception:
+                    pass
+
+            self._log(f"action_id found by {found_by}: {action_id[:16]}...")
+
+            # Router state tree: try to extract from live page, fallback to hardcoded
             from urllib.parse import quote as _quote
-            router_tree = (
-                '["",{"children":["(app)",{"children":["(auth)",{"children":["oauth2",'
-                '{"children":["consent",{"children":["__PAGE__",{}]}]}]}]}]},'
-                '"$undefined","$undefined",16]'
-            )
+            router_tree = None
+
+            # Try to extract from __NEXT_ROUTER_STATE_TREE__ or next-router-state-tree
+            rt_m = re.search(r'__NEXT_ROUTER_STATE_TREE__\s*[=:]\s*["\']([^"\']+)["\']', page_html)
+            if rt_m:
+                router_tree = rt_m.group(1)
+                self._log("router_tree extracted from __NEXT_ROUTER_STATE_TREE__")
+            else:
+                # Try to extract from RSC flight data "f" field
+                rsc_m = re.search(r'"f":\[([^\]]+)\]', page_html)
+                if rsc_m:
+                    router_tree = rsc_m.group(1)
+                    self._log("router_tree extracted from RSC flight data")
+                else:
+                    # Fallback to hardcoded router tree
+                    router_tree = (
+                        '["",{"children":["(app)",{"children":["(auth)",{"children":["oauth2",'
+                        '{"children":["consent",{"children":["__PAGE__",{}]}]}]}]}]},'
+                        '"$undefined","$undefined",16]'
+                    )
+                    self._log("router_tree using hardcoded fallback")
+
             payload = [{
                 "action": "allow",
                 "clientId": client_id,
@@ -696,7 +818,6 @@ class ProtocolOAuthClient:
             if "code=" in loc:
                 return self._code_from_url(urljoin(page_url, loc), state)
             raise RuntimeError(f"submitOAuth2Consent failed HTTP {resp.status_code}: {text[:300]}")
-
         def _complete_via_cookie_setter(label: str) -> str:
             """Mint set-cookie chain with consent as success_url, then Allow consent."""
             # Prime authorize so the AS has a pending OAuth request.

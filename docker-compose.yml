@@ -100,6 +100,8 @@ services:
       - ./grok2api/admin/settings_store.py:/app/grok2api/admin/settings_store.py:ro
       - ./grok2api/upstream/grok_build_adapter.py:/app/grok2api/upstream/grok_build_adapter.py:ro
       - ./scripts/sso_to_auth_json.py:/app/scripts/sso_to_auth_json.py:ro
+      # Hotfix: PKCE OAuth flow fix (Action ID extraction)
+      - ./grok-build-auth/xconsole_client/oauth_protocol.py:/app/grok-build-auth/xconsole_client/oauth_protocol.py:ro
     depends_on:
       redis:
         condition: service_healthy
